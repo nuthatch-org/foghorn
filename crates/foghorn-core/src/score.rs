@@ -188,9 +188,12 @@ fn freshness_score(i: &ScoreInputs, cfg: &ScoringConfig) -> Option<f64> {
 /// indexer scores about 67 and the bar marks down the slow rather than the average.
 pub const LATENCY_TAU_MULT: f64 = 2.5;
 
+fn latency_from_ratio(ratio: f64) -> f64 {
+    100.0 * (-ratio.max(0.0) / LATENCY_TAU_MULT).exp()
+}
+
 fn latency_score(i: &ScoreInputs) -> Option<f64> {
-    let ratio = i.latency_ratio?;
-    Some(100.0 * (-ratio.max(0.0) / LATENCY_TAU_MULT).exp())
+    i.latency_ratio.map(latency_from_ratio)
 }
 
 fn coverage_score(i: &ScoreInputs, cfg: &ScoringConfig) -> Option<f64> {
@@ -306,7 +309,9 @@ pub fn judge(i: &ScoreInputs, cfg: &ScoringConfig) -> ScoreOutcome {
         (availability, cfg.w_availability),
         (freshness, cfg.w_freshness),
         (coverage, cfg.w_coverage),
-        (latency, cfg.w_latency),
+        // Unmeasured latency counts as the peer median. Left out of the mean, it lifted every
+        // unmeasured indexer above all the measured ones, since only the measured could lose marks.
+        (Some(latency.unwrap_or_else(|| latency_from_ratio(1.0))), cfg.w_latency),
     ];
     let mut num = 0.0;
     let mut den = 0.0;
@@ -408,8 +413,9 @@ fn build_reasons(
     if let (Some(_a), Some(q)) = (availability, i.qos_success_rate) {
         r.push(format!("QoS success rate {:.0}%", q));
     }
-    if let Some(ratio) = i.latency_ratio {
-        r.push(format!("answers in {:.2}x the peer median latency", ratio));
+    match i.latency_ratio {
+        Some(ratio) => r.push(format!("answers in {:.2}x the peer median latency", ratio)),
+        None => r.push("latency not measured; counted as the peer median".to_string()),
     }
     if i.total_observations > 0 && i.error_observations > 0 {
         r.push(format!(
@@ -951,10 +957,14 @@ mod tests {
     }
 
     #[test]
-    fn missing_latency_is_left_out_not_zeroed() {
-        let out = judge(&healthy(), &cfg());
-        assert!(out.score.latency_score.is_none());
-        assert_eq!(out.score.grade, "A");
+    fn unmeasured_latency_counts_as_the_median_and_says_so() {
+        let unmeasured = judge(&healthy(), &cfg()).score;
+        let mut i = healthy();
+        i.latency_ratio = Some(1.0);
+        let median = judge(&i, &cfg()).score;
+        assert!(unmeasured.latency_score.is_none());
+        assert!((unmeasured.composite - median.composite).abs() < 1e-9);
+        assert!(unmeasured.reasons.iter().any(|r| r.contains("latency not measured")));
     }
 
     #[test]

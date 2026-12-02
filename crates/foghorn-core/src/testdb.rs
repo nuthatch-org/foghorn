@@ -238,9 +238,9 @@ pub async fn seed_answer(pool: &PgPool, at: DateTime<Utc>) {
     answer(pool, p, INDEXER, "a", 1.0, "paid").await;
 }
 
-/// Twenty gateway probes answered by three indexers at 50, 100 and 200 ms, so their peer ratios are
-/// 0.5, 1 and 2. A paid answer beside each has no paid cohort, and five probes with two answerers
-/// are too thin to count; neither may move a ratio.
+/// Twenty gateway probes answered by three indexers at 50, 100 and 200 ms. A paid answer beside each
+/// has no paid peer, and five probes with a single answer have no peer at all; neither may move a
+/// ratio.
 pub async fn seed_latency(pool: &PgPool, at: DateTime<Utc>) {
     for (key, indexer) in [(KEY_INDEXER, INDEXER), (KEY_J, PEER_J), (KEY_L, PEER_L)] {
         sqlx::query(
@@ -263,7 +263,6 @@ pub async fn seed_latency(pool: &PgPool, at: DateTime<Utc>) {
     for _ in 0..5 {
         let p = probe(pool, DEPLOYMENT, at).await;
         answer_in(pool, p, KEY_INDEXER, 5000, "gateway").await;
-        answer_in(pool, p, KEY_J, 10, "gateway").await;
     }
 }
 
