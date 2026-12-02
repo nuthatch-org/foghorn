@@ -2,7 +2,8 @@
 //!
 //! Scored on what Foghorn measures: block-pinned divergence probing (correctness — the one thing
 //! the QoS oracle cannot see), observed errors and per-deployment serving health (availability),
-//! measured chainhead lag (freshness), and on-chain allocation count (coverage). Emits:
+//! measured chainhead lag (freshness), response time against the other indexers answering the same
+//! probe (latency), and on-chain allocation count (coverage). Emits:
 //!   - a composite 0..100 network-quality score + A..F grade,
 //!   - actionable verdicts (naming names), and
 //!   - "needs attention" items (current, high-confidence, fix-this-now problems).
@@ -36,6 +37,9 @@ pub struct ScoreInputs {
     pub correctness_faults: i64, // probes where this indexer was the minority (wrong) cluster
     pub error_observations: i64,
     pub total_observations: i64,
+    /// Median over the window of this indexer's latency divided by the median latency of all
+    /// indexers answering the same probe in the same dispatch mode. 1.0 = the peer median.
+    pub latency_ratio: Option<f64>,
 
     // ── Recent tail (last few rounds) — drives urgent verdicts/attention ──
     pub recent_observations: i64,
@@ -180,6 +184,15 @@ fn freshness_score(i: &ScoreInputs, cfg: &ScoringConfig) -> Option<f64> {
     Some(lag_to_score(bb.max(0.0), cfg.behind_lag_blocks))
 }
 
+/// Latency tau is this times the peer median, the same rule kittiwake's QoS score uses, so a median
+/// indexer scores about 67 and the bar marks down the slow rather than the average.
+pub const LATENCY_TAU_MULT: f64 = 2.5;
+
+fn latency_score(i: &ScoreInputs) -> Option<f64> {
+    let ratio = i.latency_ratio?;
+    Some(100.0 * (-ratio.max(0.0) / LATENCY_TAU_MULT).exp())
+}
+
 fn coverage_score(i: &ScoreInputs, cfg: &ScoringConfig) -> Option<f64> {
     let count = i.allocation_count? as f64;
     // 50 at the threshold, 100 at 2× the threshold.
@@ -252,6 +265,8 @@ pub fn judge(i: &ScoreInputs, cfg: &ScoringConfig) -> ScoreOutcome {
             availability_score: None,
             freshness_score: None,
             coverage_score: None,
+            latency_score: None,
+            latency_ratio: None,
             value_score: None,
             sybil_flag: false,
             sybil_cluster_id: None,
@@ -259,7 +274,7 @@ pub fn judge(i: &ScoreInputs, cfg: &ScoringConfig) -> ScoreOutcome {
             reasons: vec![unrated_reason(i, cfg)],
             sub_scores: json!({
                 "correctness": null, "availability": null, "freshness": null,
-                "coverage": null, "value": null
+                "coverage": null, "latency": null, "latency_ratio": null, "value": null
             }),
         };
         // Unrated does not mean unremarkable. These verdicts rest on on-chain and profile facts —
@@ -277,6 +292,7 @@ pub fn judge(i: &ScoreInputs, cfg: &ScoringConfig) -> ScoreOutcome {
     let availability = availability_score(i, cfg);
     let freshness = freshness_score(i, cfg);
     let coverage = coverage_score(i, cfg);
+    let latency = latency_score(i);
 
     // `value` used to sit here, scoring query volume from the canonical oracle. It is gone: query
     // volume is DEMAND, a fact about which indexers a gateway chose to route to, and no amount of
@@ -285,11 +301,12 @@ pub fn judge(i: &ScoreInputs, cfg: &ScoringConfig) -> ScoreOutcome {
     //
     // Weighted mean over present sub-scores. Weights are renormalised by the denominator, so a
     // missing sub-score reduces the divisor rather than counting as zero.
-    let weighted: [(Option<f64>, f64); 4] = [
+    let weighted: [(Option<f64>, f64); 5] = [
         (correctness, cfg.w_correctness),
         (availability, cfg.w_availability),
         (freshness, cfg.w_freshness),
         (coverage, cfg.w_coverage),
+        (latency, cfg.w_latency),
     ];
     let mut num = 0.0;
     let mut den = 0.0;
@@ -327,6 +344,8 @@ pub fn judge(i: &ScoreInputs, cfg: &ScoringConfig) -> ScoreOutcome {
         "availability": availability,
         "freshness": freshness,
         "coverage": coverage,
+        "latency": latency,
+        "latency_ratio": i.latency_ratio,
         // Retained as an explicit null so consumers can tell the component was dropped rather
         // than silently omitted.
         "value": serde_json::Value::Null,
@@ -342,6 +361,8 @@ pub fn judge(i: &ScoreInputs, cfg: &ScoringConfig) -> ScoreOutcome {
         availability_score: availability,
         freshness_score: freshness,
         coverage_score: coverage,
+        latency_score: latency,
+        latency_ratio: i.latency_ratio,
         // Always None now. The column and the API field remain so consumers see an explicit
         // "not measured" rather than a field that silently disappeared.
         value_score: None,
@@ -386,6 +407,9 @@ fn build_reasons(
     }
     if let (Some(_a), Some(q)) = (availability, i.qos_success_rate) {
         r.push(format!("QoS success rate {:.0}%", q));
+    }
+    if let Some(ratio) = i.latency_ratio {
+        r.push(format!("answers in {:.2}x the peer median latency", ratio));
     }
     if i.total_observations > 0 && i.error_observations > 0 {
         r.push(format!(
@@ -909,6 +933,28 @@ mod tests {
         i.qos_deployments_erroring = 1;
         let out = judge(&i, &cfg());
         assert!((out.score.composite - clean).abs() < 0.01, "below gate should not change grade: {} vs {}", out.score.composite, clean);
+    }
+
+    #[test]
+    fn latency_separates_indexers_that_otherwise_saturate() {
+        let at = |ratio| {
+            let mut i = healthy();
+            i.latency_ratio = Some(ratio);
+            judge(&i, &cfg()).score
+        };
+        let (fast, median, slow) = (at(0.5), at(1.0), at(3.0));
+        assert!((median.latency_score.unwrap() - 67.03).abs() < 0.01, "{:?}", median.latency_score);
+        assert!(fast.composite > median.composite && median.composite > slow.composite);
+        assert!(fast.composite < 100.0, "nobody answers in zero time");
+        assert!(median.reasons.iter().any(|r| r.contains("1.00x the peer median")));
+        assert_eq!(median.sub_scores["latency_ratio"], 1.0);
+    }
+
+    #[test]
+    fn missing_latency_is_left_out_not_zeroed() {
+        let out = judge(&healthy(), &cfg());
+        assert!(out.score.latency_score.is_none());
+        assert_eq!(out.score.grade, "A");
     }
 
     #[test]

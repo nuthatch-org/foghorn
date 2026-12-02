@@ -160,6 +160,8 @@ pub struct IndexerScore {
     pub availability_score: Option<f64>,
     pub freshness_score: Option<f64>,
     pub coverage_score: Option<f64>,
+    pub latency_score: Option<f64>,
+    pub latency_ratio: Option<f64>,
     pub value_score: Option<f64>,
     pub sybil_flag: bool,
     pub sybil_cluster_id: Option<String>,

@@ -58,6 +58,7 @@ pub struct ScoringConfig {
     pub w_availability: f64,
     pub w_freshness: f64,
     pub w_coverage: f64,
+    pub w_latency: f64,
     /// Dead. `value` scored query volume from the canonical oracle — a demand signal probing
     /// cannot reproduce, from a feed that can be silently stale. Kept so existing config files
     /// still parse; changing it has no effect.
@@ -94,13 +95,13 @@ impl Default for ScoringConfig {
         Self {
             windows: vec![7, 30],
             interval_secs: 900,
-            // Renormalised over the four components we can actually measure, preserving their
-            // relative emphasis after `value` (0.10) was removed. Correctness leads because it is
-            // the one signal no gateway telemetry can produce at all.
-            w_correctness: 0.40,
-            w_availability: 0.30,
-            w_freshness: 0.20,
-            w_coverage: 0.10,
+            // Correctness leads because no gateway telemetry can produce it. Latency is the one
+            // component that separates competent operators, since the rest are pass rates.
+            w_correctness: 0.35,
+            w_availability: 0.25,
+            w_freshness: 0.15,
+            w_coverage: 0.05,
+            w_latency: 0.20,
             #[allow(deprecated)]
             w_value: 0.0,
             grade_a: 90.0,
