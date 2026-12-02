@@ -256,52 +256,81 @@ pub(crate) async fn load_probe_agg(
     Ok(map)
 }
 
-/// Probes a cohort needs before its median means anything, and answers an indexer needs before its
-/// ratio does.
-const LATENCY_MIN_COHORT: i64 = 3;
-const LATENCY_MIN_ANSWERS: i64 = 20;
+/// Answers an indexer needs before its latency ratio means anything.
+const LATENCY_MIN_ANSWERS: usize = 20;
 
-/// Each indexer's median, over successful answers, of its latency divided by the median of every
-/// indexer answering the same probe in the same dispatch mode. Gateway latency includes the gateway
-/// hop and paid latency does not, so the two are never compared with each other.
+/// Each indexer's geometric mean, over successful answers, of its latency divided by the median
+/// latency of the OTHER indexers answering the same probe in the same dispatch mode. Leaving itself
+/// out keeps a three-answer probe from pinning the middle indexer to exactly 1.0, and lets a probe
+/// with two answers count. Gateway latency includes the gateway hop and paid latency does not, so
+/// the two are never compared with each other.
 pub(crate) async fn load_latency_ratio(pool: &PgPool, interval: &str) -> Result<HashMap<String, f64>> {
     let rows = sqlx::query(
-        r#"WITH ok AS (
-               SELECT o.probe_id, o.dispatch_mode,
-                      COALESCE(am.indexer_address, o.indexer_address) AS addr,
-                      o.latency_ms::double precision AS latency_ms
-               FROM observation o
-               JOIN probe p ON p.id = o.probe_id
-               LEFT JOIN allocation_map am ON am.allocation_key = o.indexer_address
-                    AND am.indexer_address IS NOT NULL
-               WHERE p.dispatched_at > NOW() - $1::interval
-                 AND (am.indexer_address IS NOT NULL OR o.dispatch_mode = 'paid')
-                 AND o.response_hash IS NOT NULL
-                 AND o.error_class IS NULL
-                 AND o.latency_ms > 0
-           ),
-           cohort AS (
-               SELECT probe_id, dispatch_mode, COUNT(*) AS n,
-                      PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY latency_ms) AS med
-               FROM ok GROUP BY probe_id, dispatch_mode
-           )
-           SELECT ok.addr,
-                  PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ok.latency_ms / c.med) AS ratio
-           FROM ok
-           JOIN cohort c ON c.probe_id = ok.probe_id AND c.dispatch_mode = ok.dispatch_mode
-           WHERE c.n >= $2 AND c.med > 0
-           GROUP BY ok.addr
-           HAVING COUNT(*) >= $3"#,
+        r#"SELECT o.probe_id::text AS probe_id, o.dispatch_mode,
+                  lower(COALESCE(am.indexer_address, o.indexer_address)) AS addr,
+                  min(o.latency_ms)::double precision AS latency_ms
+           FROM observation o
+           JOIN probe p ON p.id = o.probe_id
+           LEFT JOIN allocation_map am ON am.allocation_key = o.indexer_address
+                AND am.indexer_address IS NOT NULL
+           WHERE p.dispatched_at > NOW() - $1::interval
+             AND (am.indexer_address IS NOT NULL OR o.dispatch_mode = 'paid')
+             AND o.response_hash IS NOT NULL
+             AND o.error_class IS NULL
+             AND o.latency_ms > 0
+           GROUP BY 1, 2, 3"#,
     )
     .bind(interval)
-    .bind(LATENCY_MIN_COHORT)
-    .bind(LATENCY_MIN_ANSWERS)
     .fetch_all(pool)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| (r.get::<String, _>("addr").to_lowercase(), r.get::<f64, _>("ratio")))
-        .collect())
+
+    let mut cohorts: HashMap<(String, String), Vec<(String, f64)>> = HashMap::new();
+    for r in rows {
+        cohorts
+            .entry((r.get("probe_id"), r.get("dispatch_mode")))
+            .or_default()
+            .push((r.get("addr"), r.get("latency_ms")));
+    }
+    Ok(latency_ratios(cohorts.into_values(), LATENCY_MIN_ANSWERS))
+}
+
+fn median(sorted: &[f64]) -> f64 {
+    let n = sorted.len();
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+    }
+}
+
+/// Pure half of [`load_latency_ratio`]: one cohort per (probe, dispatch mode), one entry per indexer.
+fn latency_ratios(
+    cohorts: impl IntoIterator<Item = Vec<(String, f64)>>,
+    min_answers: usize,
+) -> HashMap<String, f64> {
+    let mut logs: HashMap<String, Vec<f64>> = HashMap::new();
+    for cohort in cohorts {
+        if cohort.len() < 2 {
+            continue;
+        }
+        for (i, (addr, latency)) in cohort.iter().enumerate() {
+            let mut others: Vec<f64> = cohort
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, (_, l))| *l)
+                .collect();
+            others.sort_by(|a, b| a.total_cmp(b));
+            let peer = median(&others);
+            if peer > 0.0 {
+                logs.entry(addr.clone()).or_default().push((latency / peer).ln());
+            }
+        }
+    }
+    logs.into_iter()
+        .filter(|(_, l)| l.len() >= min_answers)
+        .map(|(addr, l)| (addr, (l.iter().sum::<f64>() / l.len() as f64).exp()))
+        .collect()
 }
 
 /// Flag deployments that diverge persistently (every round, across blocks) as
@@ -840,11 +869,28 @@ mod tests {
 
         let ratio = load_latency_ratio(&db.pool, "1 hour").await.unwrap();
 
-        assert_eq!(ratio[testdb::INDEXER], 0.5);
-        assert_eq!(ratio[testdb::PEER_J], 1.0);
-        assert_eq!(ratio[testdb::PEER_L], 2.0);
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(close(ratio[testdb::INDEXER], 50.0 / 150.0), "{ratio:?}");
+        assert!(close(ratio[testdb::PEER_J], 100.0 / 125.0), "{ratio:?}");
+        assert!(close(ratio[testdb::PEER_L], 200.0 / 75.0), "{ratio:?}");
         assert!(!ratio.contains_key(testdb::PEER_PAID));
         db.drop_database().await;
+    }
+
+    #[test]
+    fn the_middle_of_three_is_not_pinned_to_the_median() {
+        let cohort = |l: [f64; 3]| vec![("a".to_string(), l[0]), ("b".to_string(), l[1]), ("c".to_string(), l[2])];
+        let r = latency_ratios([cohort([50.0, 100.0, 200.0]), cohort([50.0, 90.0, 200.0])], 2);
+        assert!(r["b"] < 1.0, "b answered faster than the mean of its peers both times: {}", r["b"]);
+    }
+
+    #[test]
+    fn two_answers_compare_with_each_other_and_one_with_nobody() {
+        let pair = vec![("a".to_string(), 50.0), ("b".to_string(), 100.0)];
+        let lone = vec![("c".to_string(), 10.0)];
+        let r = latency_ratios([pair, lone], 1);
+        assert_eq!((r["a"], r["b"]), (0.5, 2.0));
+        assert!(!r.contains_key("c"));
     }
 
     #[tokio::test]
