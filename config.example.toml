@@ -45,10 +45,11 @@ timeout_secs  = 10
 windows        = [7, 30]   # rolling windows (days) to score over
 interval_secs  = 900
 w_correctness  = 0.35      # Foghorn's unique signal: serving WRONG data
-w_availability = 0.25      # errors / 400s / QoS success rate
-w_freshness    = 0.20      # chainhead lag / unsynced / fatal errors
-w_coverage     = 0.10      # breadth of subgraphs served
-w_value        = 0.10      # stake-to-query ratio (leech detection)
+w_availability = 0.25      # probe errors and per-deployment serving health
+w_freshness    = 0.15      # measured chainhead lag
+w_coverage     = 0.05      # breadth of subgraphs served
+w_latency      = 0.20      # response time against the peers answering the same probe
+# w_value is ignored: query volume was removed from the composite.
 grade_a        = 90.0
 grade_b        = 75.0
 grade_c        = 60.0

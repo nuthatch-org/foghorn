@@ -238,6 +238,49 @@ pub async fn seed_answer(pool: &PgPool, at: DateTime<Utc>) {
     answer(pool, p, INDEXER, "a", 1.0, "paid").await;
 }
 
+/// Twenty gateway probes answered by three indexers at 50, 100 and 200 ms, so their peer ratios are
+/// 0.5, 1 and 2. A paid answer beside each has no paid cohort, and five probes with two answerers
+/// are too thin to count; neither may move a ratio.
+pub async fn seed_latency(pool: &PgPool, at: DateTime<Utc>) {
+    for (key, indexer) in [(KEY_INDEXER, INDEXER), (KEY_J, PEER_J), (KEY_L, PEER_L)] {
+        sqlx::query(
+            "INSERT INTO allocation_map (allocation_key, indexer_address) VALUES ($1, $2)
+             ON CONFLICT (allocation_key) DO NOTHING",
+        )
+        .bind(key)
+        .bind(indexer)
+        .execute(pool)
+        .await
+        .expect("seed allocation_map");
+    }
+    for _ in 0..20 {
+        let p = probe(pool, DEPLOYMENT, at).await;
+        answer_in(pool, p, KEY_INDEXER, 50, "gateway").await;
+        answer_in(pool, p, KEY_J, 100, "gateway").await;
+        answer_in(pool, p, KEY_L, 200, "gateway").await;
+        answer_in(pool, p, PEER_PAID, 10, "paid").await;
+    }
+    for _ in 0..5 {
+        let p = probe(pool, DEPLOYMENT, at).await;
+        answer_in(pool, p, KEY_INDEXER, 5000, "gateway").await;
+        answer_in(pool, p, KEY_J, 10, "gateway").await;
+    }
+}
+
+async fn answer_in(pool: &PgPool, probe: Uuid, address: &str, latency_ms: i32, mode: &str) {
+    sqlx::query(
+        "INSERT INTO observation (probe_id, indexer_address, response_hash, latency_ms, http_status, stake_weight, dispatch_mode)
+         VALUES ($1, $2, 'a', $3, 200, 1.0, $4)",
+    )
+    .bind(probe)
+    .bind(address)
+    .bind(latency_ms)
+    .bind(mode)
+    .execute(pool)
+    .await
+    .expect("seed answer");
+}
+
 async fn probe(pool: &PgPool, deployment: &str, at: DateTime<Utc>) -> Uuid {
     let id = Uuid::new_v4();
     sqlx::query(

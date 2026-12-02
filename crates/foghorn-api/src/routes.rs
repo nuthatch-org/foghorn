@@ -570,16 +570,17 @@ pub async fn indexers(
     let sql = format!(
         r#"SELECT s.indexer_address, s.composite, s.grade, s.rated, s.correctness_score,
                   s.availability_score, s.freshness_score, s.coverage_score, s.value_score,
-                  s.sybil_flag, s.sybil_cluster_id, s.probe_count, s.reasons,
+                  s.latency_score, s.latency_ratio, s.sybil_flag, s.sybil_cluster_id, s.probe_count, s.reasons,
                   p.ens_name, p.self_stake_grt, p.allocation_count, p.reo_status, p.qos_query_count,
                   (SELECT COUNT(*) FROM verdict v WHERE v.indexer_address = s.indexer_address)::int AS verdict_count,
                   EXISTS(SELECT 1 FROM attention_item a WHERE a.indexer_address = s.indexer_address) AS needs_attention
            FROM indexer_score s
            LEFT JOIN indexer_profile p ON p.indexer_address = s.indexer_address
            WHERE s.window_days = $1
-           ORDER BY s.rated DESC, s.composite {} NULLS LAST
+           ORDER BY s.rated DESC, s.composite {dir} NULLS LAST, s.latency_score {dir} NULLS LAST,
+                    s.probe_count {dir}
            LIMIT $2 OFFSET $3"#,
-        if asc { "ASC" } else { "DESC" }
+        dir = if asc { "ASC" } else { "DESC" }
     );
 
     let rows = sqlx::query(&sql)
@@ -609,8 +610,10 @@ fn indexer_row_json(r: &sqlx::postgres::PgRow) -> Value {
             "availability": r.get::<Option<f64>, _>("availability_score"),
             "freshness": r.get::<Option<f64>, _>("freshness_score"),
             "coverage": r.get::<Option<f64>, _>("coverage_score"),
+            "latency": r.get::<Option<f64>, _>("latency_score"),
             "value": r.get::<Option<f64>, _>("value_score"),
         },
+        "latency_ratio": r.get::<Option<f64>, _>("latency_ratio"),
         "self_stake_grt": r.get::<Option<f64>, _>("self_stake_grt"),
         "allocation_count": r.get::<Option<i32>, _>("allocation_count"),
         "reo_status": r.get::<Option<String>, _>("reo_status"),

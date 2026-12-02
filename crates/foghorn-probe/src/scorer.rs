@@ -90,13 +90,15 @@ pub async fn run_score_once(cfg: &ScoringConfig, api_key: Option<&str>, pool: &P
     let mut scored = 0usize;
     for window in &windows {
         let agg = load_probe_agg(pool, &format!("{} days", window)).await?;
+        let latency = load_latency_ratio(pool, &format!("{} days", window)).await?;
 
         let mut keys: HashSet<&String> = HashSet::new();
         keys.extend(profiles.keys());
         keys.extend(agg.keys());
 
         for addr in keys {
-            let inputs = assemble(addr, *window, &agg, &recent, &profiles, &alloc_health, &sybil_map, &measured_lag);
+            let mut inputs = assemble(addr, *window, &agg, &recent, &profiles, &alloc_health, &sybil_map, &measured_lag);
+            inputs.latency_ratio = latency.get(addr.as_str()).copied();
             let outcome = judge(&inputs, cfg);
             upsert_score(pool, &outcome.score).await?;
             scored += 1;
@@ -163,6 +165,7 @@ fn assemble(
         correctness_faults: a.faults,
         error_observations: a.errors,
         total_observations: a.total,
+        latency_ratio: None,
         recent_observations: r.total,
         recent_errors: r.errors,
         recent_faults: r.faults,
@@ -251,6 +254,54 @@ pub(crate) async fn load_probe_agg(
         );
     }
     Ok(map)
+}
+
+/// Probes a cohort needs before its median means anything, and answers an indexer needs before its
+/// ratio does.
+const LATENCY_MIN_COHORT: i64 = 3;
+const LATENCY_MIN_ANSWERS: i64 = 20;
+
+/// Each indexer's median, over successful answers, of its latency divided by the median of every
+/// indexer answering the same probe in the same dispatch mode. Gateway latency includes the gateway
+/// hop and paid latency does not, so the two are never compared with each other.
+pub(crate) async fn load_latency_ratio(pool: &PgPool, interval: &str) -> Result<HashMap<String, f64>> {
+    let rows = sqlx::query(
+        r#"WITH ok AS (
+               SELECT o.probe_id, o.dispatch_mode,
+                      COALESCE(am.indexer_address, o.indexer_address) AS addr,
+                      o.latency_ms::double precision AS latency_ms
+               FROM observation o
+               JOIN probe p ON p.id = o.probe_id
+               LEFT JOIN allocation_map am ON am.allocation_key = o.indexer_address
+                    AND am.indexer_address IS NOT NULL
+               WHERE p.dispatched_at > NOW() - $1::interval
+                 AND (am.indexer_address IS NOT NULL OR o.dispatch_mode = 'paid')
+                 AND o.response_hash IS NOT NULL
+                 AND o.error_class IS NULL
+                 AND o.latency_ms > 0
+           ),
+           cohort AS (
+               SELECT probe_id, dispatch_mode, COUNT(*) AS n,
+                      PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY latency_ms) AS med
+               FROM ok GROUP BY probe_id, dispatch_mode
+           )
+           SELECT ok.addr,
+                  PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ok.latency_ms / c.med) AS ratio
+           FROM ok
+           JOIN cohort c ON c.probe_id = ok.probe_id AND c.dispatch_mode = ok.dispatch_mode
+           WHERE c.n >= $2 AND c.med > 0
+           GROUP BY ok.addr
+           HAVING COUNT(*) >= $3"#,
+    )
+    .bind(interval)
+    .bind(LATENCY_MIN_COHORT)
+    .bind(LATENCY_MIN_ANSWERS)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get::<String, _>("addr").to_lowercase(), r.get::<f64, _>("ratio")))
+        .collect())
 }
 
 /// Flag deployments that diverge persistently (every round, across blocks) as
@@ -630,8 +681,9 @@ async fn upsert_score(pool: &PgPool, s: &IndexerScore) -> Result<()> {
         r#"INSERT INTO indexer_score
              (indexer_address, window_days, computed_at, composite, grade, rated,
               correctness_score, availability_score, freshness_score, coverage_score,
-              value_score, sybil_flag, sybil_cluster_id, probe_count, reasons, sub_scores)
-           VALUES ($1,$2, NOW(),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+              value_score, sybil_flag, sybil_cluster_id, probe_count, reasons, sub_scores,
+              latency_score, latency_ratio)
+           VALUES ($1,$2, NOW(),$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
            ON CONFLICT (indexer_address, window_days) DO UPDATE SET
              computed_at = NOW(),
              composite = EXCLUDED.composite,
@@ -646,7 +698,9 @@ async fn upsert_score(pool: &PgPool, s: &IndexerScore) -> Result<()> {
              sybil_cluster_id = EXCLUDED.sybil_cluster_id,
              probe_count = EXCLUDED.probe_count,
              reasons = EXCLUDED.reasons,
-             sub_scores = EXCLUDED.sub_scores"#,
+             sub_scores = EXCLUDED.sub_scores,
+             latency_score = EXCLUDED.latency_score,
+             latency_ratio = EXCLUDED.latency_ratio"#,
     )
     .bind(&s.indexer_address)
     .bind(s.window_days)
@@ -663,6 +717,8 @@ async fn upsert_score(pool: &PgPool, s: &IndexerScore) -> Result<()> {
     .bind(s.probe_count)
     .bind(serde_json::to_value(&s.reasons)?)
     .bind(&s.sub_scores)
+    .bind(s.latency_score)
+    .bind(s.latency_ratio)
     .execute(pool)
     .await?;
     Ok(())
@@ -772,6 +828,22 @@ mod tests {
         );
         assert_eq!(agg[testdb::PEER_L].faults, 1);
         assert_eq!(agg[testdb::PEER_J].faults, 0);
+        db.drop_database().await;
+    }
+
+    #[tokio::test]
+    async fn latency_is_measured_against_the_peers_on_the_same_probe() {
+        let Some(db) = TestDb::create().await else {
+            return;
+        };
+        testdb::seed_latency(&db.pool, Utc::now() - chrono::Duration::minutes(10)).await;
+
+        let ratio = load_latency_ratio(&db.pool, "1 hour").await.unwrap();
+
+        assert_eq!(ratio[testdb::INDEXER], 0.5);
+        assert_eq!(ratio[testdb::PEER_J], 1.0);
+        assert_eq!(ratio[testdb::PEER_L], 2.0);
+        assert!(!ratio.contains_key(testdb::PEER_PAID));
         db.drop_database().await;
     }
 
